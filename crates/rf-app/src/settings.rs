@@ -1434,6 +1434,11 @@ pub struct Settings {
     pub sync_layout: bool,
     pub default_sort: rf_core::SortKey,
     pub default_sort_desc: bool,
+    /// The columns after `default_sort` when the default sorts by several columns (issue 3226:
+    /// making a folder layout the default kept only its first sort column). Written only when
+    /// there are any, so a settings file without them reads as a single column as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_sort_then: Vec<(rf_core::SortKey, rf_core::SortDir)>,
     pub default_group: String,
     pub folders_first: bool,
     /// Files before folders (ignored while `folders_first` is on).
@@ -1946,6 +1951,12 @@ pub struct Settings {
     pub dock_start_recommended: bool,
     /// Show pinned apps and the alphabetical list together when Start opens.
     pub dock_start_app_overview: bool,
+    /// The Start panel's "Tüm uygulamalar" grouped by category in cards, as Windows 11's category view (issue 2581). Off: the
+    /// alphabetical list. Also switched by the "Görünüm" button on the panel itself, which remembers it here.
+    pub dock_start_categories: bool,
+    /// "Önerilenler" also lists the apps started last from Start and the search (rustyfiles' own record of them), among the recent
+    /// documents by their time. Off: documents only, as before.
+    pub dock_start_recent_apps: bool,
     /// The Start panel grows out of the left island: the island's glass widens upwards into the panel and shrinks back into the island
     /// when it closes (`dock/grow_host.rs`). On by default; off: the panel opens above the island as a window of its own, as it always did.
     pub dock_start_grow: bool,
@@ -2283,6 +2294,7 @@ impl Default for Settings {
             sync_layout: false,
             default_sort: rf_core::SortKey::Name,
             default_sort_desc: false,
+            default_sort_then: Vec::new(),
             default_group: "none".into(),
             folders_first: true,
             files_first: false,
@@ -2485,6 +2497,8 @@ impl Default for Settings {
             dock_window_titles: false,
             dock_start_recommended: true,
             dock_start_app_overview: false,
+            dock_start_categories: false,
+            dock_start_recent_apps: false,
             // on: the Start panel grows out of the island; the switch on the Dock page turns it off
             dock_start_grow: true,
             dock_size: Default::default(),
@@ -2887,18 +2901,31 @@ impl Settings {
     /// when the file is there but cannot be read or understood right now (locked, mid-edit): the caller keeps what it has.
     /// Blocks briefly (the read retries a locked file): not for the UI thread.
     pub fn load_readonly() -> Option<Self> {
-        Self::load_followed().map(|(s, _)| s)
+        Self::load_followed_with(false).map(|(s, _)| s)
+    }
+
+    /// Only `dismissed_update`, for the first thing `main` does (`installer::startup`): it needs that one value, and reading it
+    /// through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
+    pub fn dismissed_update_only() -> Option<String> {
+        let text = rf_core::read_config(&path()?).ok()?;
+        let table: toml::Table = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        table.get("dismissed_update")?.as_str().map(str::to_string)
     }
 
     /// [`Settings::load_readonly`] and the file as it was read (in the table form a save produces, before the migration): for a process
     /// that REPLACES its settings with the reload and so also has to move its baseline to this table ([`Settings::follow_file`]).
     pub fn load_followed() -> Option<(Self, toml::Table)> {
+        Self::load_followed_with(true)
+    }
+
+    fn load_followed_with(want_file: bool) -> Option<(Self, toml::Table)> {
         let mut s = match Self::read_file(false) {
             FileRead::Read(s) => *s,
             FileRead::Missing => Settings::default(),
             FileRead::Bad => return None,
         };
-        let file = toml::Table::try_from(&s).unwrap_or_default();
+        // (a caller that drops the table, `load_readonly`, does not pay for building it)
+        let file = if want_file { toml::Table::try_from(&s).unwrap_or_default() } else { toml::Table::new() };
         s.migrate();
         Some((s, file))
     }
@@ -2992,6 +3019,19 @@ impl Settings {
             Vec::new()
         };
         let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
+        // A file that is valid as a whole (nearly every file) needs ONE deserialization. The key-by-key loop below costs a full
+        // deserialization and two table clones per key (about 170 keys in a real file, twice before the first paint), and is only
+        // needed to find which key is the bad one.
+        {
+            let mut whole = base.clone();
+            for (k, v) in &table {
+                whole.insert(k.clone(), v.clone());
+            }
+            if let Ok(mut s) = Settings::deserialize(toml::Value::Table(whole)) {
+                s.parts_unnamed_in_old_file = unnamed;
+                return Ok(s);
+            }
+        }
         for (k, v) in table {
             let mut trial = base.clone();
             trial.insert(k.clone(), v);
@@ -3384,6 +3424,25 @@ mod tests {
         let restored = super::Settings::parse_migrated(&text).unwrap();
         assert!(restored.usb_stop_hotkey);
         assert_eq!(restored.usb_stop_hotkey_keys, "ctrl-alt-u");
+    }
+
+    /// Issue 3226: the columns after the first in the default sort are kept with their own
+    /// directions, and a file written before them reads as a single column.
+    #[test]
+    fn the_default_sort_columns_after_the_first_survive_save_and_load() {
+        use rf_core::{SortDir, SortKey};
+        let mut s = super::Settings::parse_lenient("").unwrap();
+        assert!(s.default_sort_then.is_empty());
+        s.default_sort = SortKey::Type;
+        s.default_sort_then = vec![(SortKey::Size, SortDir::Desc), (SortKey::Name, SortDir::Asc)];
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back = super::Settings::parse_migrated(&text).unwrap();
+        assert_eq!(back.default_sort, SortKey::Type);
+        assert_eq!(back.default_sort_then, s.default_sort_then, "{text}");
+        // making a single column sort the default again clears the extra columns from the file
+        let mut single = back;
+        single.default_sort_then.clear();
+        assert!(!toml::to_string_pretty(&single).unwrap().contains("default_sort_then"));
     }
 
     #[test]
@@ -4405,5 +4464,48 @@ mod hidden_recent_tests {
         assert!(h.hides(r"C:\a.txt", 90), "an older use is the one removed");
         assert!(!h.hides(r"C:\a.txt", 110), "used again later: shown again");
         assert!(!h.hides(r"C:\b.txt", 100), "another path");
+    }
+
+    /// A file that is valid as a whole takes one deserialization; one bad key must still cost only that key.
+    #[test]
+    fn whole_file_fast_path_agrees_with_the_key_by_key_loop() {
+        use super::Settings;
+        let mut s = Settings::default();
+        s.show_hidden = true;
+        s.dismissed_update = Some("9.9.9".into());
+        let good = toml::to_string_pretty(&s).unwrap();
+        let fast = Settings::parse_lenient(&good).unwrap();
+        assert_eq!(toml::to_string_pretty(&fast).unwrap(), good);
+        // the same file with one wrong value: that key falls back, every other one is kept
+        let bad = good.lines().map(|l| if l.starts_with("theme = ") { "theme = \"mor\"" } else { l }).collect::<Vec<_>>().join("\n");
+        assert!(bad != good, "the test file really has a theme line to spoil");
+        let slow = Settings::parse_lenient(&bad).unwrap();
+        assert!(slow.show_hidden && slow.dismissed_update.as_deref() == Some("9.9.9"));
+    }
+
+    /// Measurement for the perf review (finding 3): `cargo test -p rf-app --lib settings_parse_timing --release -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn settings_parse_timing() {
+        use super::Settings;
+        let good = toml::to_string_pretty(&Settings::default()).unwrap();
+        let keys = good.lines().filter(|l| l.contains(" = ")).count();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            Settings::parse_lenient(&good).unwrap();
+        }
+        let fast = t.elapsed() / 20;
+        // a duplicate-free bad key forces the old key-by-key loop
+        let bad = good.lines().map(|l| if l.starts_with("theme = ") { "theme = \"mor\"" } else { l }).collect::<Vec<_>>().join("\n");
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            Settings::parse_lenient(&bad).unwrap();
+        }
+        let slow = t.elapsed() / 20;
+        let table: toml::Table = toml::from_str(&good).unwrap();
+        let t = std::time::Instant::now();
+        let whole_ok = <Settings as serde::Deserialize>::deserialize(toml::Value::Table(table.clone())).is_ok();
+        eprintln!("top-level keys {}, whole deserialize ok={whole_ok} in {:?}", table.len(), t.elapsed());
+        eprintln!("settings lines ~{keys}: whole-file parse {fast:?}, key-by-key parse {slow:?}");
     }
 }

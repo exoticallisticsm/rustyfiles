@@ -1,6 +1,7 @@
 //! Quick search (Alt+Space by default): a small window over whatever app is in front that finds
 //! installed apps, files and folders (rustyfiles' name index), Chrome / Edge bookmarks, and
-//! offers a web search. A typed calculation is answered first (`calc.rs`; Enter copies). Enter
+//! offers a web search. A web address opens directly in the browser.
+//! A typed calculation is answered first (`calc.rs`; Enter copies). Enter
 //! opens, Ctrl+Enter shows the item in its folder, Shift+Enter previews it with DirectLook, Esc
 //! closes. What is opened often comes first, and what was chosen
 //! for the same typed letters before comes first of all ("En iyi eşleşme": see `Picks`).
@@ -481,6 +482,28 @@ fn with_usage<R>(f: impl FnOnce(&mut HashMap<String, Use>) -> R) -> R {
     with_store(|u| f(&mut u.map))
 }
 
+/// The apps started last from Start and the search, newest first, at most `limit`: `(id, name, when in seconds since 1970)`. For
+/// "Önerilenler" (the setting `dock_start_recent_apps`). Reads the file when it changed: a worker thread.
+pub(crate) fn recent_apps(limit: usize) -> Vec<(String, String, u64)> {
+    let mut v: Vec<(String, String, u64)> = with_usage(|m| {
+        m.values()
+            .filter_map(|u| match &u.target {
+                Target::App { id, name } if u.last > 0 => Some((id.clone(), if name.trim().is_empty() { u.title.clone() } else { name.clone() }, u.last)),
+                _ => None,
+            })
+            .collect()
+    });
+    v.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    v.truncate(limit);
+    v
+}
+
+/// How much each app has been used, by its id in lower case (what [`boost`] gives its "app:" entry): the Start panel's category cards
+/// put the apps used most first (issue 2581). Reads the file when it changed: a worker thread.
+pub(crate) fn app_uses() -> HashMap<String, u32> {
+    with_usage(|m| m.iter().filter_map(|(k, u)| k.strip_prefix("app:").map(|id| (id.to_lowercase(), boost(u).max(0) as u32))).collect())
+}
+
 /// How much use lifts an item: grows with the count, fades over weeks without use.
 fn boost(u: &Use) -> i32 {
     let days = now_secs().saturating_sub(u.last) as f64 / 86_400.0;
@@ -491,6 +514,10 @@ fn boost(u: &Use) -> i32 {
 /// The item was opened after `query` was typed: its use is counted ([`remember`]) and the choice is kept for those letters
 /// ([`remember_pick`]).
 pub(crate) fn remember_for(query: &str, item: &Item) {
+    // A directly entered address can contain private query parameters. Bookmarks still count as before.
+    if item.section == Section::Web && matches!(item.target, Target::Url { .. }) {
+        return;
+    }
     remember(item);
     remember_pick(query, &item.target);
 }
@@ -895,8 +922,42 @@ pub(crate) fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
+/// Recognizes a whole web address without turning a file name or search phrase into a URL.
+fn direct_web_url(query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return None;
+    }
+    let inferred_scheme = query.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."));
+    let url = if inferred_scheme {
+        format!("https://{query}")
+    } else {
+        let (scheme, _) = query.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        query.to_string()
+    };
+    // Parse for authority validation but keep the original spelling, including any fragment.
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    let authority = uri.authority()?;
+    let host = authority.host();
+    if authority.as_str().contains('@')
+        || !host.chars().any(|c| c.is_ascii_alphanumeric())
+        || (host.len() < authority.as_str().len() && authority.port_u16().is_none())
+        || (inferred_scheme && host.eq_ignore_ascii_case("www."))
+    {
+        return None;
+    }
+    Some(url)
+}
+
 /// Searches every source for `query` (blocks: run off the UI thread).
 fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool) -> Found {
+    if let Some(url) = direct_web_url(query) {
+        let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0 };
+        return Found { items: vec![item], index_building: false, index_off: false };
+    }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
         return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
@@ -1409,7 +1470,10 @@ impl QuickSearch {
             (Target::App { id, name }, _) => {
                 let app = rf_win::apps::App { id: id.clone(), name: name.clone() };
                 launch(move || {
-                    if let Err(e) = rf_win::apps::launch(&app) {
+                    // through the shell thread, ahead of its queue, as Start starts an app (issue 3234: picks were not started for
+                    // minutes while the shell thread was busy, then all at once; a worker thread asking the shell itself is what the
+                    // shell thread's own comment warns about)
+                    if let Err(e) = rf_win::dock::startapps::launch(&app) {
                         log::warn!("quick search: start {}: {e:#}", app.name);
                     }
                 });
@@ -1966,7 +2030,7 @@ mod tests {
     }
 
     // (not `super::*`: gpui's own `test` attribute would come with it)
-    use super::{Bookmark, WebSearch, fold, parse_bookmarks, score, score_with, web_url};
+    use super::{Bookmark, Section, Target, WebSearch, direct_web_url, fold, parse_bookmarks, score, score_with, search, web_url};
 
     #[test]
     fn forgetting_one_item_takes_its_use_and_its_choices_and_nothing_else() {
@@ -2019,6 +2083,35 @@ mod tests {
             "other":{"type":"folder","children":[]},"synced":{"type":"folder","children":[]}},"version":1}"#;
         let b = parse_bookmarks(json);
         assert_eq!(b, vec![Bookmark { name: "GitHub".into(), url: "https://github.com/".into() }, Bookmark { name: "https://docs.rs/".into(), url: "https://docs.rs/".into() }]);
+    }
+
+    #[test]
+    fn a_pasted_web_address_is_the_direct_result() {
+        for (query, url) in [
+            (" https://example.com/path?q=a%20b&key=2#part \r\n", "https://example.com/path?q=a%20b&key=2#part"),
+            ("HTTP://localhost:8080", "HTTP://localhost:8080"),
+            ("http://[::1]:8080/test", "http://[::1]:8080/test"),
+            ("www.example.com/path", "https://www.example.com/path"),
+        ] {
+            let found = search(query, WebSearch::Google, false, false, false);
+            assert_eq!(found.items.len(), 1);
+            let item = &found.items[0];
+            assert_eq!(item.section, Section::Web);
+            assert!(matches!(&item.target, Target::Url { url: actual } if actual == url));
+            assert!(!found.index_building && !found.index_off);
+        }
+    }
+
+    #[test]
+    fn only_whole_http_and_https_addresses_open_directly() {
+        for query in [
+            "release.notes", "search https://example.com", "https://example.com another word",
+            "https://example.com\nhttps://example.org", "file:///C:/notes.txt", "javascript:alert(1)",
+            "ms-settings://display", "https://", "https:///path", "https://:443",
+            "https://example.com:notaport", "https://name@example.com", r"https://example.com\path", "www.",
+        ] {
+            assert_eq!(direct_web_url(query), None, "{query}");
+        }
     }
 
     #[test]
