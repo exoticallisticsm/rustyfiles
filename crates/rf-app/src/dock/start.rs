@@ -102,6 +102,8 @@ struct AppMenu {
     location: Option<PathBuf>,
     /// The menu of an app in the open folder (it can be taken out of it).
     in_folder: bool,
+    /// The category cards are shown: the app can be moved to another category.
+    in_cards: bool,
 }
 
 /// The rows of the app menu, top to bottom.
@@ -131,6 +133,8 @@ enum AppMenuItem {
     /// A shortcut on the user's desktop, for a packaged app too (it has no file of its own to drag: Claude, reported on Discord on
     /// 2026-12-13).
     DesktopShortcut,
+    /// "Kategoriye taşı": the app into another category of the cards (issue 2581: the category is worked out, and can be wrong).
+    Category,
 }
 
 /// Where the shortcuts made for packaged apps are kept (`startdrag::link_for`): made once, read after that, made again if gone.
@@ -152,6 +156,9 @@ impl AppMenu {
         let mut v = vec![AppMenuItem::Pin, AppMenuItem::PinDock];
         if self.in_folder {
             v.push(AppMenuItem::OutOfFolder);
+        }
+        if self.in_cards {
+            v.push(AppMenuItem::Category);
         }
         v.push(AppMenuItem::Admin);
         if self.location.is_some() {
@@ -245,6 +252,13 @@ pub struct StartView {
     /// as the last frame drew it (the keyboard brings a row into view by it).
     home_scroll: ScrollHandle,
     home_cards_at: usize,
+    /// The pinned grid shows every pin ("Tümünü göster", the home page of the cards); closed again at each opening.
+    pins_expanded: bool,
+    /// The "Kategoriye taşı" list, and the use counts the cards were last ordered by (a choice regroups them at once with these).
+    cat_menu: Option<cats::CatMenu>,
+    cat_uses: Arc<std::collections::HashMap<String, u32>>,
+    /// Whether the last frame drew the "Görünüm" button (Tab only stops on what is drawn).
+    view_button_drawn: bool,
     list_scroll: UniformListScrollHandle,
     results_scroll: ScrollHandle,
     reveal_results: bool,
@@ -262,6 +276,7 @@ pub struct StartView {
     _grace: Option<Task<()>>,
     /// Keyboard stops (Tab goes field, "Tümü" or "Geri", the gear, power).
     page_focus: FocusHandle,
+    view_focus: FocusHandle,
     settings_focus: FocusHandle,
     power_focus: FocusHandle,
 
@@ -494,6 +509,10 @@ impl StartView {
             cat_open_scroll: ScrollHandle::new(),
             home_scroll: ScrollHandle::new(),
             home_cards_at: 0,
+            pins_expanded: false,
+            cat_menu: None,
+            cat_uses: Arc::new(std::collections::HashMap::new()),
+            view_button_drawn: false,
             list_scroll: UniformListScrollHandle::new(),
             results_scroll: ScrollHandle::new(),
             reveal_results: false,
@@ -506,6 +525,7 @@ impl StartView {
             confirm_yes: false,
             _grace: None,
             page_focus: cx.focus_handle(),
+            view_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             power_focus: cx.focus_handle(),
             generation: 0,
@@ -579,6 +599,8 @@ impl StartView {
         self.cat_app = None;
         self.cats_scroll.scroll_to_item(0);
         self.home_scroll.scroll_to_item(0);
+        self.pins_expanded = false;
+        self.cat_menu = None;
         self.grid_page = 0;
         self.wheel = page::WheelPager::default();
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -667,6 +689,7 @@ impl StartView {
         self.app_menu = None;
         self.folder = None;
         self.cat_open = None;
+        self.cat_menu = None;
         self.power = PowerMenu::Closed;
         cx.notify();
     }
@@ -738,6 +761,7 @@ impl StartView {
         let avatar_px = home::avatar_px(cx.global::<Env>().scale);
         let want_avatar = (self.avatar_px != avatar_px).then_some(avatar_px);
         let current = self.apps.clone();
+        let chosen_now = self.pins.categories.clone();
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let list = quick_search::apps();
@@ -751,14 +775,20 @@ impl StartView {
                 // (the category cards at every opening, not only with a new list: what was started since changes their order)
                 let uses = quick_search::app_uses();
                 let base: &[AppEntry] = sorted.as_ref().map_or(current.as_slice(), |(v, _)| v.as_slice());
-                let groups = startcats::groups(base, |a| uses.get(&a.id.to_lowercase()).copied().unwrap_or(0));
                 let pins = if have_pins { None } else { load_or_seed_pins(&list) };
+                // (the user's "Kategoriye taşı" choices are in the pin file: the one just read, or the one the panel has)
+                let chosen = pins.as_ref().map_or(chosen_now, |p| p.categories.clone());
+                let groups = startcats::groups(
+                    base,
+                    |a| uses.get(&a.id.to_lowercase()).copied().unwrap_or(0),
+                    |a| chosen.get(&a.id.to_lowercase()).and_then(|k| startcats::Category::from_key(k)),
+                );
                 // (a domain account's display name can take a moment to come from the server: not on the UI thread)
                 let user = (!have_user).then(rf_win::dock::power::display_name);
                 let avatar = want_avatar.map(rf_win::dock::startuser::account_picture);
-                (list, sorted, groups, pins, user, avatar)
+                (list, sorted, groups, Arc::new(uses), pins, user, avatar)
             });
-            let (list, sorted, groups, pins, user, avatar) = work.await;
+            let (list, sorted, groups, uses, pins, user, avatar) = work.await;
             let _ = this.update(cx, |me, cx| {
                 me.loading = false;
                 if let Some(u) = user {
@@ -777,6 +807,7 @@ impl StartView {
                     me.rows = rows;
                 }
                 me.cats = cats::ordered(groups, me.turkish);
+                me.cat_uses = uses;
                 // (a card or a category that is not there any more lets go of the keyboard)
                 if me.cat_spot.is_some_and(|i| i >= me.cats.len()) {
                     me.cat_spot = None;
@@ -1121,7 +1152,9 @@ impl StartView {
         self.app_hi = 0;
         let id = app.id.clone();
         let a = app.clone();
-        self.app_menu = Some(AppMenu { app, at, location: None, in_folder });
+        let in_cards = self.cards_shown();
+        self.cat_menu = None;
+        self.app_menu = Some(AppMenu { app, at, location: None, in_folder, in_cards });
         cx.spawn(async move |this, cx| {
             let loc = cx.background_executor().spawn(async move { startapps::location(&a) }).await;
             let _ = this.update(cx, |me, cx| {
@@ -1160,6 +1193,11 @@ impl StartView {
                 }
             }
             AppMenuItem::DesktopShortcut => Self::desktop_shortcut(m.app),
+            // (the list of categories opens in the menu's place; the quiet time is for the list's own click)
+            AppMenuItem::Category => {
+                self.open_cat_menu(m.app, m.at, cx);
+                return;
+            }
         }
         self.quiet();
         cx.notify();
@@ -1409,6 +1447,8 @@ impl StartView {
         let field_at = field_at(cx);
         let at = if self.page_focus.is_focused(window) {
             TabStop::PageButton
+        } else if self.view_focus.is_focused(window) {
+            TabStop::View
         } else if self.settings_focus.is_focused(window) {
             TabStop::Gear
         } else if self.power_focus.is_focused(window) {
@@ -1416,8 +1456,9 @@ impl StartView {
         } else {
             TabStop::Field
         };
-        match startkeys::tab_stop(field_at, at, back, self.page_button_drawn) {
+        match startkeys::tab_stop_with(field_at, at, back, self.page_button_drawn, self.view_button_drawn) {
             TabStop::Field => self.focus_field(window, cx),
+            TabStop::View => window.focus(&self.view_focus, cx),
             TabStop::PageButton => window.focus(&self.page_focus, cx),
             TabStop::Gear => window.focus(&self.settings_focus, cx),
             TabStop::Power => window.focus(&self.power_focus, cx),
@@ -1446,7 +1487,7 @@ impl StartView {
             return;
         }
         self.notice = None;
-        let footer = self.page_focus.is_focused(window) || self.settings_focus.is_focused(window) || self.power_focus.is_focused(window);
+        let footer = self.page_focus.is_focused(window) || self.view_focus.is_focused(window) || self.settings_focus.is_focused(window) || self.power_focus.is_focused(window);
 
         // the power menu and the app menu take the keys while they are open
         if self.power != PowerMenu::Closed {
@@ -1478,6 +1519,13 @@ impl StartView {
                     self.answer_power(self.confirm_yes, cx);
                 }
                 _ => {}
+            }
+            return;
+        }
+        // the category list takes the keys while it is open
+        if self.cat_menu.is_some() {
+            if self.cat_menu_key(key, cx) {
+                cx.stop_propagation();
             }
             return;
         }
@@ -1575,6 +1623,9 @@ impl StartView {
                 cx.stop_propagation();
                 if let Some((app, at)) = self.keyboard_menu_target() {
                     self.open_menu(app, at, cx);
+                } else if let Some(gi) = self.cat_spot.filter(|_| self.cards_shown() && !searching) {
+                    // a card is a group, not an app: the Menu key opens it, and the menu of an app is a key away inside
+                    self.open_category(gi, cx);
                 }
             }
             "down" | "up" => {
@@ -1834,6 +1885,8 @@ impl Render for StartView {
         let theme = theme_of(pal);
         // (the home page of the cards has all apps on it: no "Tümü" button, so no Tab stop for one)
         self.page_button_drawn = page::page_button_shown(searching, self.apps_ready) && !self.cards_home();
+        // (the all-apps part draws it: the all-apps page, the overview, the home page of the cards; not over results or the A–Z index)
+        self.view_button_drawn = page::page_button_shown(searching, self.apps_ready) && self.alphabet.is_none() && (self.page == Page::All || self.overview || self.cards_home());
 
         let body = if searching {
             self.render_results(pal, theme, cx)
@@ -2155,6 +2208,7 @@ impl StartView {
                 AppMenuItem::Location => (L::FolderOpen, t!("Dosya konumunu aç")),
                 AppMenuItem::OutOfFolder => (L::LogOut, t!("Klasörden çıkar")),
                 AppMenuItem::DesktopShortcut => (L::Link, t!("Masaüstünde kısayol oluştur")),
+                AppMenuItem::Category => (L::Tags, t!("Kategoriye taşı")),
             };
             let menu_w = fit_w(&items.iter().map(|&it| label_of(it).1).collect::<Vec<_>>(), MENU_W);
             let h = items.len() as f32 * MENU_ROW + 12.0;
@@ -2181,6 +2235,8 @@ impl StartView {
             }
             out.push(col.into_any_element());
         }
+        // ---- the category list ("Kategoriye taşı"), in the app menu's place
+        out.extend(self.render_cat_menu(pal, view_w, view_h, cx));
 
         // ---- the power menu, above the power button at the bottom right
         match self.power {
@@ -2272,6 +2328,7 @@ impl StartView {
 fn dismiss_listener(cx: &mut Context<StartView>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     cx.listener(|this: &mut StartView, _: &MouseDownEvent, _, cx| {
         this.app_menu = None;
+        this.cat_menu = None;
         this.quiet();
         this.set_power(PowerMenu::Closed, cx);
         cx.stop_propagation();
@@ -2323,7 +2380,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)), location: location.map(Into::into), in_folder: false }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)), location: location.map(Into::into), in_folder: false, in_cards: false }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2345,6 +2402,10 @@ mod tests {
         let mut m = menu(None);
         m.in_folder = true;
         assert_eq!(m.items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::OutOfFolder, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app in a folder can be taken out");
+        // with the category cards shown an app can be moved to another category (issue 2581), and only then
+        let mut m = menu(None);
+        m.in_cards = true;
+        assert_eq!(m.items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::Category, AppMenuItem::Admin, AppMenuItem::DesktopShortcut]);
     }
 
     #[test]

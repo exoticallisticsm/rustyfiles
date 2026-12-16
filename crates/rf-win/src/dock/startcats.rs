@@ -18,7 +18,9 @@
 //! A CARD shows the first four apps as icons two by two; with more than four the fourth place is a small square of the next four, which
 //! opens the whole category ([`face`]).
 
+use super::startkeys::{self, FieldAt};
 use super::startlist::Move;
+use super::startpage::{self, Spot};
 use crate::apps::App;
 
 /// Windows 11's categories of "All apps".
@@ -47,6 +49,26 @@ impl Category {
 		Category::Social,
 		Category::Utilities,
 	];
+
+	/// The category's name in Start's pin file, where the user's choices are kept (`startpins::PinFile::categories`).
+	pub fn key(self) -> &'static str {
+		match self {
+			Category::Accessibility => "accessibility",
+			Category::Creativity => "creativity",
+			Category::DeveloperTools => "developer_tools",
+			Category::Entertainment => "entertainment",
+			Category::Games => "games",
+			Category::Other => "other",
+			Category::Productivity => "productivity",
+			Category::Social => "social",
+			Category::Utilities => "utilities",
+		}
+	}
+
+	/// The category of a key from the file; `None` for one this version does not know.
+	pub fn from_key(key: &str) -> Option<Category> {
+		Category::ALL.into_iter().find(|c| c.key() == key)
+	}
 }
 
 /// A category with fewer apps than this goes into "Other", as in Windows' view.
@@ -178,18 +200,27 @@ pub struct Group {
 }
 
 /// The apps grouped by category. `apps` is the alphabetical list; `uses` says how much the user starts an app (0: never, or not
-/// known). A category with fewer than [`MIN_APPS`] apps joins "Other"; inside a group the apps used most come first and equals keep
-/// the list's order. The groups come in [`Category::ALL`]'s order (the view sorts them by their names in the user's language), empty
-/// ones left out.
-pub fn groups(apps: &[App], uses: impl Fn(&App) -> u32) -> Vec<Group> {
+/// known); `chosen` is the category the user moved an app to ("Kategoriye taşı"), if any, which wins over [`classify`]. A category
+/// with fewer than [`MIN_APPS`] apps joins "Other", unless the user put an app in it: a card the user asked for does not vanish. Inside
+/// a group the apps used most come first and equals keep the list's order. The groups come in [`Category::ALL`]'s order (the view sorts
+/// them by their names in the user's language), empty ones left out.
+pub fn groups(apps: &[App], uses: impl Fn(&App) -> u32, chosen: impl Fn(&App) -> Option<Category>) -> Vec<Group> {
 	let mut by: Vec<Vec<usize>> = vec![Vec::new(); Category::ALL.len()];
+	let mut asked = [false; Category::ALL.len()];
 	let slot = |c: Category| Category::ALL.iter().position(|x| *x == c).unwrap_or(0);
 	for (i, a) in apps.iter().enumerate() {
-		by[slot(classify(&a.name, &a.id))].push(i);
+		let s = match chosen(a) {
+			Some(c) => {
+				asked[slot(c)] = true;
+				slot(c)
+			}
+			None => slot(classify(&a.name, &a.id)),
+		};
+		by[s].push(i);
 	}
 	let other = slot(Category::Other);
 	for s in 0..by.len() {
-		if s != other && !by[s].is_empty() && by[s].len() < MIN_APPS {
+		if s != other && !asked[s] && !by[s].is_empty() && by[s].len() < MIN_APPS {
 			let moved = std::mem::take(&mut by[s]);
 			by[other].extend(moved);
 		}
@@ -216,6 +247,69 @@ pub fn face(apps: &[usize]) -> (&[usize], &[usize]) {
 	} else {
 		(&apps[..3], &apps[3..apps.len().min(7)])
 	}
+}
+
+/// Where the keyboard is on the home page of the cards (Windows 11's scrolling Start: the pinned grid, the recommended entries, then
+/// the category cards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeAt {
+    /// In the search field.
+    Field,
+    /// On a pinned tile or a recommended entry (the home page's own cursor).
+    Spot(Spot),
+    /// On a category card.
+    Card(usize),
+}
+
+/// What the home page of the cards holds, for [`home_step`]: the pinned grid's page and its size, how many pins, how many recommended
+/// entries are drawn, how many cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomeShape {
+    pub page: usize,
+    pub per_page: usize,
+    pub pins: usize,
+    pub recs: usize,
+    pub cards: usize,
+}
+
+/// Where an arrow or page key leads on the home page of the cards, for a field at `field`. The pinned grid and the recommended entries
+/// move as on the ordinary home page (`startkeys::home_step`); Down from their bottom row goes on into the cards, and Up from the cards'
+/// first row comes back to the row above them (the recommended entries' last row, else the grid's bottom row). In the cards the moves
+/// are [`step_grid`]'s. With the field below the content, Up from the field lands on the cards' last row (what is nearest to it) and
+/// Down from that row goes back to the field.
+pub fn home_step(field: FieldAt, at: HomeAt, mv: Move, s: HomeShape) -> HomeAt {
+    let below = field == FieldAt::Bottom;
+    let card = |c: Option<usize>| c.map_or(HomeAt::Field, HomeAt::Card);
+    let spot = |sp: Option<Spot>| sp.map_or(HomeAt::Field, HomeAt::Spot);
+    match at {
+        HomeAt::Card(i) => {
+            if mv == Move::Up && i < COLS {
+                let above = if s.recs > 0 {
+                    Some(Spot::Rec((s.recs - 1) / startpage::REC_COLS * startpage::REC_COLS))
+                } else {
+                    let end = startpage::page_range(s.page, s.per_page, s.pins).end;
+                    end.checked_sub(1).map(|j| Spot::Pin(j / startpage::COLS * startpage::COLS))
+                };
+                if let Some(a) = above {
+                    return HomeAt::Spot(a);
+                }
+            }
+            card(step_grid(below, Some(i), mv, s.cards, COLS))
+        }
+        HomeAt::Field => {
+            if s.cards > 0 && ((below && matches!(mv, Move::Up | Move::PageUp)) || (s.pins == 0 && s.recs == 0 && matches!(mv, Move::Down | Move::Right | Move::PageDown))) {
+                return card(step_grid(below, None, mv, s.cards, COLS));
+            }
+            spot(startkeys::home_step(field, None, mv, s.page, s.per_page, s.pins, s.recs))
+        }
+        HomeAt::Spot(sp) => {
+            let at_bottom = startpage::step_home(Some(sp), Move::Down, s.page, s.per_page, s.pins, s.recs) == Some(sp);
+            if s.cards > 0 && at_bottom && matches!(mv, Move::Down | Move::PageDown) {
+                return HomeAt::Card(0);
+            }
+            spot(startkeys::home_step(field, Some(sp), mv, s.page, s.per_page, s.pins, s.recs))
+        }
+    }
 }
 
 /// The keyboard cursor after an arrow or page key in a grid of `n` cells, `cols` across (the category cards, or the apps of an open
@@ -360,7 +454,7 @@ mod tests {
 			app("Xylophone Tutor", "a.b"),
 			app("Spotify", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
 		];
-		let g = groups(&apps, |_| 0);
+		let g = groups(&apps, |_| 0, |_| None);
 		let cats: Vec<Category> = g.iter().map(|g| g.category).collect();
 		assert_eq!(cats, [Category::Other, Category::Social, Category::Utilities], "one entertainment app is no card of its own");
 		let other = &g[0];
@@ -381,18 +475,99 @@ mod tests {
 			app("Speedtest", "Ookla.SpeedtestbyOokla_43tkc6nmykmb6!App"),
 			app("WinRAR", "{6D809377-6AF0-444B-8957-A3773F02200E}\\WinRAR\\WinRAR.exe"),
 		];
-		let g = groups(&apps, |a| match a.name.as_str() {
-			"WinRAR" => 9,
-			"Clock" => 2,
-			_ => 0,
-		});
+		let g = groups(
+			&apps,
+			|a| match a.name.as_str() {
+				"WinRAR" => 9,
+				"Clock" => 2,
+				_ => 0,
+			},
+			|_| None,
+		);
 		assert_eq!(g.len(), 1);
 		assert_eq!(g[0].apps, [3, 1, 0, 2]);
 	}
 
 	#[test]
 	fn nothing_to_group_gives_no_cards() {
-		assert!(groups(&[], |_| 0).is_empty());
+		assert!(groups(&[], |_| 0, |_| None).is_empty());
+	}
+
+	#[test]
+	fn the_users_choice_wins_and_keeps_its_card_even_when_small() {
+		let apps = vec![
+			app("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+			app("Clock", "Microsoft.WindowsAlarms_8wekyb3d8bbwe!App"),
+			app("Speedtest", "Ookla.SpeedtestbyOokla_43tkc6nmykmb6!App"),
+			app("WinRAR", "{6D809377-6AF0-444B-8957-A3773F02200E}\\WinRAR\\WinRAR.exe"),
+			app("Payroll Desk", "a.b"),
+		];
+		// the user moved Payroll Desk to Productivity: a card of one app, kept because it was asked for
+		let g = groups(&apps, |_| 0, |a| (a.name == "Payroll Desk").then_some(Category::Productivity));
+		let cats: Vec<Category> = g.iter().map(|g| g.category).collect();
+		assert_eq!(cats, [Category::Productivity, Category::Utilities]);
+		assert_eq!(g[0].apps, [4]);
+		// moving a utility out leaves three: still a card
+		let g = groups(&apps, |_| 0, |a| (a.name == "WinRAR").then_some(Category::Other));
+		assert_eq!(g.iter().map(|g| (g.category, g.apps.len())).collect::<Vec<_>>(), [(Category::Other, 2), (Category::Utilities, 3)]);
+	}
+
+	#[test]
+	fn every_category_has_a_key_that_reads_back() {
+		for c in Category::ALL {
+			assert_eq!(Category::from_key(c.key()), Some(c));
+		}
+		assert_eq!(Category::from_key("knitting"), None);
+	}
+
+	// ---- the home page of the cards
+
+	/// Two rows of pins (ten), two recommended entries in one row, nine cards.
+	const SHAPE: HomeShape = HomeShape { page: 0, per_page: 18, pins: 10, recs: 2, cards: 9 };
+
+	#[test]
+	fn down_runs_from_the_pins_through_the_recommended_entries_into_the_cards() {
+		let mut at = HomeAt::Field;
+		let mut path = Vec::new();
+		for _ in 0..5 {
+			at = home_step(FieldAt::Top, at, Move::Down, SHAPE);
+			path.push(at);
+		}
+		assert_eq!(path, [HomeAt::Spot(Spot::Pin(0)), HomeAt::Spot(Spot::Pin(6)), HomeAt::Spot(Spot::Rec(0)), HomeAt::Card(0), HomeAt::Card(4)]);
+		// without recommended entries the pins lead straight into the cards
+		let no_recs = HomeShape { recs: 0, ..SHAPE };
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Spot(Spot::Pin(7)), Move::Down, no_recs), HomeAt::Card(0));
+		// with nothing above the cards, Down from the field lands on the first card
+		let bare = HomeShape { pins: 0, recs: 0, ..SHAPE };
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Field, Move::Down, bare), HomeAt::Card(0));
+		// and with no cards the home page is the ordinary one
+		let none = HomeShape { cards: 0, ..SHAPE };
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Spot(Spot::Rec(0)), Move::Down, none), HomeAt::Spot(Spot::Rec(0)));
+	}
+
+	#[test]
+	fn up_from_the_cards_first_row_comes_back_to_the_row_above_them() {
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Card(2), Move::Up, SHAPE), HomeAt::Spot(Spot::Rec(0)));
+		let no_recs = HomeShape { recs: 0, ..SHAPE };
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Card(2), Move::Up, no_recs), HomeAt::Spot(Spot::Pin(6)), "the grid's bottom row");
+		// a second page of pins: its bottom row (pins 18..20 on a page of eighteen)
+		let two_pages = HomeShape { page: 1, pins: 20, recs: 0, ..SHAPE };
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Card(0), Move::Up, two_pages), HomeAt::Spot(Spot::Pin(18)));
+		// nothing above: the cards keep the cursor
+		let bare = HomeShape { pins: 0, recs: 0, ..SHAPE };
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Card(1), Move::Up, bare), HomeAt::Card(1));
+		// inside the cards the moves are the grid's
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Card(5), Move::Up, SHAPE), HomeAt::Card(1));
+		assert_eq!(home_step(FieldAt::Top, HomeAt::Card(3), Move::Right, SHAPE), HomeAt::Card(4));
+	}
+
+	#[test]
+	fn with_the_field_below_up_enters_at_the_cards_and_down_from_their_last_row_leaves() {
+		assert_eq!(home_step(FieldAt::Bottom, HomeAt::Field, Move::Up, SHAPE), HomeAt::Card(8));
+		assert_eq!(home_step(FieldAt::Bottom, HomeAt::Card(8), Move::Down, SHAPE), HomeAt::Field);
+		// Down from the field still enters at the top, and Down at the bottom of the pins still goes on into the cards
+		assert_eq!(home_step(FieldAt::Bottom, HomeAt::Field, Move::Down, SHAPE), HomeAt::Spot(Spot::Pin(0)));
+		assert_eq!(home_step(FieldAt::Bottom, HomeAt::Spot(Spot::Rec(1)), Move::Down, SHAPE), HomeAt::Card(0));
 	}
 
 	#[test]

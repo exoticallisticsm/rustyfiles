@@ -3463,5 +3463,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Verimlilik", "Productivity"),
     ("Sosyal", "Social"),
     ("Yardımcı programlar ve araçlar", "Utilities & tools"),
+    ("Kategoriye taşı", "Move to category"),
+    ("Tümünü göster", "Show all"),
+    ("Daha az göster", "Show less"),
+    ("Önerilenlerde son kullanılan uygulamalar", "Recently used apps in Recommended"),
+    ("Önerilenler, son belgelerin yanında Başlat'tan ve aramadan en son başlattığınız uygulamaları da ne zaman başlattığınızla birlikte gösterir.", "Recommended also shows the apps you started last from Start and the search, with when you started them, beside the recent documents."),
 ];
 

@@ -19,9 +19,22 @@
 //! WHAT IT COSTS. The groups are made with the list on the worker thread that sorts it (a few hundred names against a word list, well
 //! under a millisecond in a release build), with the use counts read there too; the cards build only the icons they show.
 
-use rf_win::dock::startcats::{self, Category, Group};
+use rf_win::dock::startcats::{self, Category, Group, HomeAt, HomeShape};
 
 use super::*;
+
+/// The "Kategoriye taşı" menu of an app (from its menu): the app, where it opens, and the row the keyboard is on. Its rows are the
+/// nine categories and "Otomatik" (back to the category worked out for the app).
+pub(super) struct CatMenu {
+    pub app: AppEntry,
+    pub at: Point<Pixels>,
+    pub hi: usize,
+}
+
+/// The rows of the "Kategoriye taşı" menu: `None` is "Otomatik".
+fn cat_menu_rows() -> Vec<Option<Category>> {
+    std::iter::once(None).chain(Category::ALL.into_iter().map(Some)).collect()
+}
 
 /// Space between the cards.
 const GAP: f32 = 12.0;
@@ -91,9 +104,11 @@ impl StartView {
 		cx.notify();
 	}
 
-	/// The "Görünüm: Kategori" / "Görünüm: Liste" button beside the heading of the all-apps part.
+	/// The "Görünüm: Kategori" / "Görünüm: Liste" button beside the heading of the all-apps part. A keyboard stop of its own (Tab,
+	/// then Enter or Space), so that the view can be switched without a mouse.
 	pub(super) fn view_button(&self, pal: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
 		let (hover, pressed) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla());
+		let ring = theme_of(pal).accent;
 		let on = self.categories;
 		h_flex()
 			.id("start-view")
@@ -102,6 +117,11 @@ impl StartView {
 			.gap(px(4.))
 			.items_center()
 			.rounded(px(6.))
+			// (room for the keyboard ring, which is the border's colour)
+			.border_2()
+			.border_color(transparent_black())
+			.track_focus(&self.view_focus)
+			.focus_visible(move |s| s.border_color(ring))
 			.cursor_pointer()
 			.hover(move |s| s.bg(hover))
 			.active(move |s| s.bg(pressed))
@@ -163,10 +183,12 @@ impl StartView {
 					.items_center()
 					.justify_center()
 					.rounded(px(8.))
-					.bg(pal.field_fill().hsla())
-					// (room for the keyboard ring, which is the border's colour)
+					// The card stands out from the glass in either tone: a soft fill of the text's colour and a hairline round it. (The
+					// field's fill it had first was DARKER than the panel on dark glass, so the cards hardly showed, measured on
+					// 2026-12-16: 4 against 7 of 255.) The keyboard ring takes the hairline's place, in the accent.
+					.bg(pal.hover_fill().hsla())
 					.border_2()
-					.border_color(if selected { theme.accent } else { transparent_black() })
+					.border_color(if selected { theme.accent } else { pal.separator().hsla() })
 					.child(square),
 			)
 			.child(
@@ -193,7 +215,7 @@ impl StartView {
 		let hover = pal.hover_fill().hsla();
 		let icon = self.app_picture(&app, ICON, pal, cx);
 		let tip: SharedString = app.name.clone().into();
-		let (a1, a2) = (app.clone(), app);
+		let (a1, a2, a3) = (app.clone(), app.clone(), app);
 		div()
 			.id(("start-cat-app", a))
 			.size(px(CELL))
@@ -210,14 +232,16 @@ impl StartView {
 					this.launch_app(a1.clone(), cx)
 				}
 			}))
-			.on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-				cx.stop_propagation();
-				this.open_menu(a2.clone(), ev.position, cx)
-			}))
-			.into_any_element()
-	}
+            // a press that moves picks the app up (to the dock, or out of the panel as a shortcut), as in the list
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.drag_press(drag::Picked::Listed { app: a3.clone() }, ev.position, None, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_menu(a2.clone(), ev.position, cx)
+            }))
+            .into_any_element()
+    }
 
-	/// The fourth place of a card with more than four apps: the next apps' icons small, two by two. A click opens the category.
+    /// The fourth place of a card with more than four apps: the next apps' icons small, two by two. A click opens the category.
 	fn card_cluster(&mut self, gi: usize, apps: &[usize], pal: Palette, cx: &mut Context<Self>) -> AnyElement {
 		let hover = pal.hover_fill().hsla();
 		let mini = (CELL - 2.0 * 6.0 - 3.0) / 2.0;
@@ -280,30 +304,14 @@ impl StartView {
 	/// An arrow or page key on the cards (`None`: the keyboard went back to the field). In the overview, Up from the cards' first row
 	/// goes to the pinned grid's bottom row, as it does from the list's first app.
 	pub(super) fn move_card_cursor(&mut self, mv: Move, field: FieldAt) {
-		// Up from the cards' first row climbs to what stands over them on the home page: the recommended entries' last row (the
-		// scrolling page of the cards), else the pinned grid's bottom row
-		if self.page == Page::Home && mv == Move::Up && self.cat_spot.is_some_and(|i| i < startcats::COLS) {
-			let recs = if self.cards_home() { self.rec_shown() } else { 0 };
-			let above = if recs > 0 {
-				Some(Spot::Rec((recs - 1) / page::REC_COLS * page::REC_COLS))
-			} else {
-				let end = page::page_range(self.grid_page, self.layout.per_page, self.pin_cells.len()).end;
-				end.checked_sub(1).map(|j| Spot::Pin(j / page::COLS * page::COLS))
-			};
-			if above.is_some() {
-				self.spot = above;
-				self.cat_spot = None;
-				self.scroll_home_to(above);
-				return;
-			}
+		// (on the home page the cards are part of the one scrolling page: its own rule)
+		if self.cards_home() {
+			self.move_home_with_cards(mv, field);
+			return;
 		}
 		self.cat_spot = startcats::step_grid(field == FieldAt::Bottom, self.cat_spot, mv, self.cats.len(), startcats::COLS);
 		if let Some(i) = self.cat_spot {
-			if self.cards_home() {
-				self.home_scroll.scroll_to_item(self.home_cards_at + i / startcats::COLS);
-			} else {
-				self.cats_scroll.scroll_to_item(i / startcats::COLS);
-			}
+			self.cats_scroll.scroll_to_item(i / startcats::COLS);
 		}
 	}
 
@@ -323,27 +331,144 @@ impl StartView {
 	/// and on from their bottom row into the cards (Up from the cards' first row comes back, `move_card_cursor`). With the field below
 	/// the content, Up from the field lands on the cards' last row, the nearest to it.
 	pub(super) fn move_home_with_cards(&mut self, mv: Move, field: FieldAt) {
-		if self.cat_spot.is_some() {
-			self.move_card_cursor(mv, field);
+		// (the rule is `startcats::home_step`, pure and tested; this only reads the page and obeys)
+		let shape = HomeShape { page: self.grid_page, per_page: self.layout.per_page, pins: self.pin_cells.len(), recs: self.rec_shown(), cards: self.cats.len() };
+		let at = match (self.cat_spot, self.spot) {
+			(Some(i), _) => HomeAt::Card(i),
+			(None, Some(s)) => HomeAt::Spot(s),
+			(None, None) => HomeAt::Field,
+		};
+		match startcats::home_step(field, at, mv, shape) {
+			HomeAt::Field => {
+				self.spot = None;
+				self.cat_spot = None;
+			}
+			HomeAt::Spot(s) => {
+				self.cat_spot = None;
+				self.spot = Some(s);
+				if let Spot::Pin(i) = s {
+					self.grid_page = page::page_of(i, self.layout.per_page);
+				}
+				self.scroll_home_to(Some(s));
+			}
+			HomeAt::Card(i) => {
+				self.spot = None;
+				self.cat_spot = Some(i);
+				self.home_scroll.scroll_to_item(self.home_cards_at + i / startcats::COLS);
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------ "Kategoriye taşı"
+
+	/// The category an app is in now: the user's choice, else the one worked out for it.
+	pub(super) fn category_of(&self, app: &AppEntry) -> Category {
+		self.pins.category_of(&app.id).and_then(Category::from_key).unwrap_or_else(|| startcats::classify(&app.name, &app.id))
+	}
+
+	/// The cards again, from the list and the use counts the panel has (after a choice: no reading, the change shows at once).
+	pub(super) fn regroup(&mut self) {
+		let uses = self.cat_uses.clone();
+		let chosen = self.pins.categories.clone();
+		let groups = startcats::groups(&self.apps, |a| uses.get(&a.id.to_lowercase()).copied().unwrap_or(0), |a| chosen.get(&a.id.to_lowercase()).and_then(|k| Category::from_key(k)));
+		self.cats = ordered(groups, self.turkish);
+		if self.cat_spot.is_some_and(|i| i >= self.cats.len()) {
+			self.cat_spot = None;
+		}
+		if self.cat_open.is_some_and(|i| i >= self.cats.len()) {
+			self.cat_open = None;
+			self.cat_app = None;
+		}
+	}
+
+	/// "Kategoriye taşı" was chosen in an app's menu: the list of categories opens where the menu was, on the app's own category.
+	pub(super) fn open_cat_menu(&mut self, app: AppEntry, at: Point<Pixels>, cx: &mut Context<Self>) {
+		let now = self.pins.category_of(&app.id).and_then(Category::from_key);
+		let hi = cat_menu_rows().iter().position(|r| *r == now).unwrap_or(0);
+		self.cat_menu = Some(CatMenu { app, at, hi });
+		cx.notify();
+	}
+
+	/// A row of the category list was chosen: the app goes to that category (or back to the one worked out for it), the choice is
+	/// kept in Start's pin file, and the cards are made again.
+	pub(super) fn choose_category(&mut self, row: Option<Category>, cx: &mut Context<Self>) {
+		let Some(menu) = self.cat_menu.take() else { return };
+		// (before the pin file has been read, a write would replace what is still to be loaded)
+		if !self.live() || !self.pins_loaded {
+			cx.notify();
 			return;
 		}
-		if field == FieldAt::Bottom && self.spot.is_none() && matches!(mv, Move::Up | Move::PageUp) {
-			self.move_card_cursor(mv, field);
-			return;
+		// a choice that is the category the app would be in anyway is no choice: the file keeps nothing for it
+		let key = row.filter(|c| *c != startcats::classify(&menu.app.name, &menu.app.id)).map(Category::key);
+		if self.pins.set_category(&menu.app.id, key) {
+			save_pins(self.pins.clone());
+			self.regroup();
 		}
-		let (per, shown, pins) = (self.layout.per_page, self.rec_shown(), self.pin_cells.len());
-		// (the bottom of the pins and the recommended entries: where Down has nowhere further to go in them)
-		let at_bottom = self.spot.is_some() && page::step_home(self.spot, Move::Down, self.grid_page, per, pins, shown) == self.spot;
-		if matches!(mv, Move::Down | Move::PageDown) && (at_bottom || (pins == 0 && shown == 0)) {
-			self.spot = None;
-			self.move_card_cursor(Move::Down, FieldAt::Top);
-			return;
+		self.quiet();
+		cx.notify();
+	}
+
+	/// The keys while the category list is open. True when the key was the list's.
+	pub(super) fn cat_menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+		let Some(menu) = self.cat_menu.as_mut() else { return false };
+		let rows = cat_menu_rows();
+		match key {
+			"escape" => {
+				self.cat_menu = None;
+				cx.notify();
+			}
+			"up" | "down" => {
+				menu.hi = startlist::step_results(menu.hi.min(rows.len() - 1), key == "up", rows.len());
+				cx.notify();
+			}
+			"enter" => {
+				let row = rows[menu.hi.min(rows.len() - 1)];
+				self.choose_category(row, cx);
+			}
+			_ => return false,
 		}
-		self.spot = startkeys::home_step(field, self.spot, mv, self.grid_page, per, pins, shown);
-		if let Some(Spot::Pin(i)) = self.spot {
-			self.grid_page = page::page_of(i, per);
+		true
+	}
+
+	/// The category list, where the app's menu was: "Otomatik" (with the category worked out for the app), then the nine categories,
+	/// the app's own one ticked.
+	pub(super) fn render_cat_menu(&mut self, pal: Palette, view_w: f32, view_h: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
+		let Some(menu) = self.cat_menu.as_ref() else { return Vec::new() };
+		let (hover, pressed, text, border) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), pal.text().hsla(), pal.separator().hsla());
+		let fill = glass_watch::dock_panel_fill(pal.mix < 0.5, true);
+		let current = self.category_of(&menu.app);
+		let worked_out = startcats::classify(&menu.app.name, &menu.app.id);
+		let chosen = self.pins.category_of(&menu.app.id).and_then(Category::from_key);
+		let rows = cat_menu_rows();
+		let (w, row_h) = (MENU_W + 40.0, MENU_ROW);
+		let h = rows.len() as f32 * row_h + 12.0;
+		let x = f32::from(menu.at.x).min(view_w - w - 8.0).max(8.0);
+		let y = f32::from(menu.at.y).min(view_h - h - 8.0).max(8.0);
+		let hi = menu.hi;
+		let mut col = v_flex().id("start-cat-menu").absolute().left(px(x)).top(px(y)).w(px(w)).p(px(6.)).rounded(theme::RADIUS).bg(fill).border_1().border_color(border).shadow_lg().occlude();
+		for (i, row) in rows.into_iter().enumerate() {
+			let (label, ticked): (SharedString, bool) = match row {
+				None => (format!("{} ({})", t!("Otomatik"), label(worked_out)).into(), chosen.is_none()),
+				Some(c) => (label(c).into(), chosen.is_some() && c == current),
+			};
+			col = col.child(
+				h_flex()
+					.id(("start-cat-menu-row", i))
+					.h(px(row_h))
+					.px(px(10.))
+					.gap_3()
+					.items_center()
+					.rounded(theme::RADIUS_SM)
+					.cursor_pointer()
+					.text_sm()
+					.when(i == hi, |d| d.bg(pressed))
+					.when(i != hi, |d| d.hover(move |s| s.bg(hover)))
+					.child(div().w(px(16.)).flex_shrink_0().children(ticked.then(|| Icon::new(L::Check).size(px(14.)).text_color(text))))
+					.child(div().truncate().child(label))
+					.on_click(cx.listener(move |this, _, _, cx| this.choose_category(row, cx))),
+			);
 		}
-		self.scroll_home_to(self.spot);
+		vec![backdrop_of(cx).into_any_element(), col.into_any_element()]
 	}
 
 	/// The keys while a category is open. True when the key was the category's.
@@ -403,7 +528,7 @@ impl StartView {
 				let Some(app) = self.apps.get(a).cloned() else { continue };
 				let selected = self.cat_app == Some(r * OPEN_COLS + c);
 				let icon = self.app_picture(&app, page::TILE_ICON, pal, cx);
-				let (a1, a2) = (app.clone(), app.clone());
+				let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
 				row = row.child(
 					v_flex()
 						.id(("cat-open-app", a))
@@ -424,6 +549,7 @@ impl StartView {
 								this.launch_app(a1.clone(), cx)
 							}
 						}))
+						.on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.drag_press(drag::Picked::Listed { app: a3.clone() }, ev.position, None, cx)))
 						.on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
 							cx.stop_propagation();
 							this.open_menu(a2.clone(), ev.position, cx)

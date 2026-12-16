@@ -58,10 +58,22 @@ pub(super) fn rec_line(when: When, date: &str, w: Words) -> String {
 }
 
 /// Reads the recent documents and chooses the entries: the newest first, each once, only those still there. Each comes with its date
-/// written in the user's format (for an old one). Blocks (the disk, the shell thread): a worker thread.
-fn read_recs() -> Vec<(Pick, String)> {
+/// written in the user's format (for an old one). With `apps` (the setting `dock_start_recent_apps`) the apps started last from Start
+/// and the search are candidates too, by when they were started, and only those still installed. Blocks (the disk, the shell thread):
+/// a worker thread.
+fn read_recs(apps: bool) -> Vec<(Pick, String)> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let picks = startrecent::choose(startrecent::recent_candidates(), now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), startrecent::still_there);
+    let mut candidates = startrecent::recent_candidates();
+    if apps {
+        let installed: std::collections::HashSet<String> = quick_search::apps().iter().map(|a| a.id.to_lowercase()).collect();
+        candidates.extend(
+            quick_search::recent_apps(startrecent::LIMIT)
+                .into_iter()
+                .filter(|(id, _, _)| installed.contains(&id.to_lowercase()))
+                .map(|(id, name, last_secs)| startrecent::Candidate { name, source: Source::App(id), at_ms: (last_secs as i64).saturating_mul(1000), used: true }),
+        );
+    }
+    let picks = startrecent::choose(candidates, now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), startrecent::still_there);
     if picks.is_empty() {
         return Vec::new();
     }
@@ -100,7 +112,8 @@ impl StartView {
             return;
         }
         self.recs_loaded = false;
-        let work = cx.background_spawn(async move { read_recs() });
+        let apps = cx.global::<Settings>().dock_start_recent_apps;
+        let work = cx.background_spawn(async move { read_recs(apps) });
         self._recs_task = Some(cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -260,7 +273,7 @@ impl StartView {
         let room = page::page_room(panel_h, self.notice.is_some());
         let cards_home = self.cards_home();
         let layout = if cards_home {
-            page::scroll_layout(pins, for_layout)
+            page::scroll_layout(pins, for_layout, self.pins_expanded)
         } else if self.overview {
             page::overview_layout(room, pins)
         } else {
@@ -331,8 +344,9 @@ impl StartView {
                 grid = grid.child(line);
             }
         }
-        // the dots at the grid's right edge, in the padding: one for each page
-        if layout.pages > 1 {
+        // the dots at the grid's right edge, in the padding: one for each page (the home page of the cards has "Tümünü göster" instead,
+        // as Windows 11's Start)
+        if layout.pages > 1 && !cards_home {
             let mut dots = v_flex().absolute().right(px(-(page::SIDE_PAD - 4.0))).top_0().h_full().justify_center();
             for p in 0..layout.pages {
                 let on = p == self.grid_page;
@@ -431,6 +445,33 @@ impl StartView {
             self.home_cards_at = 3 + usize::from(has_recs);
             let view = self.view_button(pal, cx);
             let rows = self.card_rows(pal, theme, cx);
+            // "Tümünü göster" / "Daha az göster" (Windows' "Show all"): every pin on the page, or the first three rows again
+            let expand = (layout.pages > 1 || self.pins_expanded).then(|| {
+                let (hover, pressed) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla());
+                let open = self.pins_expanded;
+                h_flex()
+                    .id("start-pins-expand")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed))
+                    .child(div().text_size(px(12.)).child(if open { t!("Daha az göster") } else { t!("Tümünü göster") }))
+                    .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(12.)).text_color(secondary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.live() {
+                            return;
+                        }
+                        this.pins_expanded = !open;
+                        this.grid_page = 0;
+                        // (a cursor on a pin that a shorter grid no longer shows would start an app that is not on the screen)
+                        this.spot = None;
+                        cx.notify();
+                    }))
+            });
             return v_flex()
                 .id("start-home-scroll")
                 .size_full()
@@ -438,7 +479,7 @@ impl StartView {
                 .overflow_y_scroll()
                 .track_scroll(&self.home_scroll)
                 .when(folder_open, |d| d.opacity(0.08))
-                .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().child(heading(t!("Sabitlenenler"), text)))
+                .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Sabitlenenler"), text)).children(expand))
                 .child(grid)
                 .children(recommended)
                 .child(
