@@ -1,0 +1,96 @@
+# Ruststudio solution. Projects are Cargo packages; the workspace Cargo.toml beside this file is generated from this list.
+[[project]]
+kind = "application"
+name = "rf-app"
+path = "crates/rf-app"
+
+[[project]]
+kind = "library"
+name = "rf-archive"
+path = "crates/rf-archive"
+
+[[project]]
+kind = "library"
+name = "rf-convert"
+path = "crates/rf-convert"
+
+[[project]]
+kind = "library"
+name = "rf-core"
+path = "crates/rf-core"
+
+[[project]]
+kind = "library"
+name = "rf-dialog"
+path = "crates/rf-dialog"
+
+[[project]]
+kind = "application"
+name = "rf-elevate"
+path = "crates/rf-elevate"
+
+[[project]]
+kind = "library"
+name = "rf-glass"
+path = "crates/rf-glass"
+
+[[project]]
+kind = "library"
+name = "rf-jxl"
+path = "crates/rf-jxl"
+
+[[project]]
+kind = "application"
+name = "rf-launcher"
+path = "crates/rf-launcher"
+
+[[project]]
+kind = "library"
+name = "rf-linux"
+path = "crates/rf-linux"
+
+[[project]]
+kind = "application"
+name = "rf-mac"
+path = "crates/rf-mac"
+
+[[project]]
+kind = "library"
+name = "rf-nearby"
+path = "crates/rf-nearby"
+
+[[project]]
+kind = "library"
+name = "rf-player"
+path = "crates/rf-player"
+
+[[project]]
+kind = "application"
+name = "rf-shellguard"
+path = "crates/rf-shellguard"
+
+[[project]]
+kind = "library"
+name = "rf-win"
+path = "crates/rf-win"
+
+[[project]]
+kind = "library"
+name = "rustdecoder"
+path = "crates/rustdecoder"
+
+[[project]]
+kind = "application"
+name = "gpustress"
+path = "tools/gpustress"
+
+[[project]]
+kind = "library"
+name = "velopack"
+path = "vendor/velopack"
+
+[solution]
+configuration = "debug"
+name = "rustyfiles"
+startup = "rf-app"
+version = 1
