@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_windows::hybrid;
+use gpui_platform_windows::hybrid;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
@@ -316,7 +316,7 @@ const FIND_MARK_FOR: std::time::Duration = std::time::Duration::from_millis(1600
 
 /// A setting's row as drawn: when a search result was picked for it, with a soft accent wash, and the page scrolled (at its first paint)
 /// so that the row stands near the top.
-fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, row: E) -> E {
+pub(crate) fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, row: E) -> E {
     if collecting() || !FIND.with(|f| f.borrow().as_ref().is_some_and(|t| t.title == title)) {
         return row;
     }
@@ -1440,7 +1440,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
 
 /// Marks a setting's row for a moment and scrolls the page to it at its first paint (a search result or a related setting was
 /// picked: issue 126).
-fn mark_found(title: String, window: &mut Window, cx: &mut App) {
+pub(crate) fn mark_found(title: String, window: &mut Window, cx: &mut App) {
     FIND.with(|f| *f.borrow_mut() = Some(FindTarget { title, scrolled: false }));
     window
         .spawn(cx, async move |cx| {
@@ -4834,7 +4834,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::AppWindow,
             t!("Arşivler nerede açılsın"),
             None,
-            dropdown("archives-open-in", p, s.archives_open_in, vec![(A::Here, t!("Aynı sekmede").to_string()), (A::NewTab, t!("Yeni sekmede").to_string()), (A::NewWindow, t!("Yeni pencerede").to_string())], |s, v| {
+            dropdown("archives-open-in", p, s.archives_open_in, vec![(A::Here, t!("Aynı sekmede").to_string()), (A::NewTab, t!("Yeni sekmede").to_string()), (A::NewWindow, t!("Yeni pencerede").to_string()), (A::OtherPane, t!("Diğer panelde aç").to_string())], |s, v| {
                 s.archives_open_in = v
             }),
         ));
@@ -5982,6 +5982,8 @@ mod ext_tests {
 
 fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let start_on = rf_win::dialogs::starts_with_windows();
+    // (the fork samples the two loads only while asked, and the ask lasts 30 s: every look at this page renews it)
+    hybrid::watch_load(true);
     let load = hybrid::load_snapshot();
     let pct = |v: Option<f32>| v.map(crate::i18n::pct).unwrap_or_else(|| "—".into());
     let live = format!(
@@ -6908,6 +6910,8 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                     return;
                 }
                 let mut what: Vec<String> = programs.iter().map(|k| program_key_name(k).to_string()).collect();
+                // (Ferry's three switches are one line)
+                what.dedup();
                 if dialogs_on {
                     what.push(t!("rustyfiles'ın Aç / Kaydet pencereleri").to_string());
                 }
@@ -6972,6 +6976,9 @@ fn program_key_name(key: &str) -> &'static str {
         "open_rules" => t!("Dosya türlerinin açıldığı programlar"),
         "toolbar_commands" => t!("Özel komutlar"),
         "app_icon" => t!("Uygulama simgesi"),
+        "background_image" => t!("Arka plan resmi"),
+        "dock_start_icon" => t!("Başlat düğmesi simgesi"),
+        "ferry_enabled" | "ferry_visibility" | "ferry_auto_accept_trusted" => t!("Ferry"),
         _ => t!("Tema klasörü"),
     }
 }
