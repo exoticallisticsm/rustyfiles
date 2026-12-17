@@ -4,6 +4,11 @@
 #   scripts\build-installer.ps1                          build, pack, scan  ->  target\installer\Releases\rustyfiles-win-Setup.exe
 #   scripts\build-installer.ps1 -NoBuild                 pack and scan the binaries already in target\release
 #   scripts\build-installer.ps1 -CertThumbprint <sha1>   also sign with a code-signing certificate from Cert:\CurrentUser\My
+#   scripts\build-installer.ps1 -UpdateRepo <url>        where the installed copy looks for updates (default: this clone's origin)
+#
+# UPDATES. The installed copy looks for updates in -UpdateRepo's GitHub releases, which defaults to `git remote get-url origin`: a
+# fork's installer is built from the fork and never replaces itself with the official build. A fork without releases simply never
+# finds an update. The build is checked to carry that address.
 #
 # WHY. Defender's detections of rustyfiles (Trojan:Win32/Wacatac.B!ml, Suschil!rfn: issues 1200, 1507) were machine-learning verdicts on
 # new unsigned files, chiefly Velopack's execution stub, which carried the app's icon and version written into a prebuilt binary. The
@@ -21,6 +26,7 @@ param(
 	[string]$Version = '',
 	[string]$CertThumbprint = '',
 	[string]$TimestampUrl = 'http://timestamp.digicert.com',
+	[string]$UpdateRepo = '',
 	[switch]$SkipScan
 )
 $ErrorActionPreference = 'Stop'
@@ -46,6 +52,15 @@ if (-not $Version) {
 }
 $vpk = Find-Tool 'vpk' @((Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'))
 
+if (-not $UpdateRepo) {
+	$UpdateRepo = (git -C $root remote get-url origin 2>$null)
+	if (-not $UpdateRepo) { throw 'no origin remote: name the update source with -UpdateRepo' }
+}
+# (GitHub's web address, as the update source wants it: no .git, no trailing slash, https)
+$UpdateRepo = $UpdateRepo.Trim() -replace '\.git$', '' -replace '/$', '' -replace '^git@github\.com:', 'https://github.com/'
+if ($UpdateRepo -notmatch '^https://github\.com/[^/]+/[^/]+$') { throw "not a GitHub repository address: $UpdateRepo" }
+Write-Host "updates will come from $UpdateRepo"
+
 $cert = $null
 if ($CertThumbprint) {
 	$cert = Get-Item "Cert:\CurrentUser\My\$CertThumbprint" -ErrorAction SilentlyContinue
@@ -65,10 +80,16 @@ if (-not $NoBuild) {
 	Push-Location $root
 	try {
 		# (the release's command, x64: --locked builds from Cargo.lock as committed)
+		$env:RUSTYFILES_UPDATE_REPO = $UpdateRepo
 		cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
 		if ($LASTEXITCODE -ne 0) { throw 'the build failed' }
-	} finally { Pop-Location }
+	} finally { Remove-Item Env:RUSTYFILES_UPDATE_REPO -ErrorAction SilentlyContinue; Pop-Location }
 }
+
+# the program must carry the update source (with -NoBuild the binaries may come from a build that did not name it)
+$exeText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $release 'rustyfiles.exe')))
+if (-not $exeText.Contains($UpdateRepo)) { throw "target\release\rustyfiles.exe does not look for updates in $UpdateRepo (build without -NoBuild)" }
+Remove-Variable exeText
 
 if (Test-Path $work) { Remove-Item $work -Recurse -Force }
 New-Item -ItemType Directory $publish, $launcherDir -Force | Out-Null
@@ -133,3 +154,4 @@ Write-Host ""
 Write-Host "Installer:    $setup"
 Write-Host "Portable zip: $portable"
 Write-Host "Version $Version, signature: $sig"
+Write-Host "Updates from: $UpdateRepo"

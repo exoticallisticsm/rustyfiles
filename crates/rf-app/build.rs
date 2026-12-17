@@ -25,6 +25,7 @@ fn build_info() {
     println!("cargo:rustc-env=RUSTYFILES_COMMIT={hash}{}", if dirty { "+" } else { "" });
     println!("cargo:rustc-env=RUSTYFILES_BUILT={secs}");
     println!("cargo:rerun-if-env-changed=RUSTYFILES_STAMP_BUILD");
+    println!("cargo:rerun-if-env-changed=RUSTYFILES_UPDATE_REPO");
     // a new commit or a checkout rebuilds the stamp: HEAD, the branch it points at, packed refs
     // (refs live in the common dir when this is a worktree)
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
